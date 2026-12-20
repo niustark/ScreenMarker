@@ -196,4 +196,6 @@ pub(crate) unsafe fn peek_finish_now(hwnd: HWND) {
     WIN_W = s;
     WIN_H = s;
     InvalidateRect(hwnd, None, true);
+    // 缩回收纳态了：静置计时从这里开始
+    idle_touch(hwnd);
 }

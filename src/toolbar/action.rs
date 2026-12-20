@@ -10,8 +10,108 @@ pub(crate) static mut ICON_DRAG: bool = false;
 pub(crate) static mut ICON_P0: (i32, i32) = (0, 0);
 pub(crate) static mut WIN_P0: (i32, i32) = (0, 0);
 
-pub(crate) unsafe fn apply_action(hwnd: HWND, act: Action, state_ptr: *const RefCell<AppState>) {
-    let canvas_hwnd = HWND(TOOLBAR_CANVAS as *mut _);
+// ---------- 收纳态静置自动隐藏 ----------
+
+/// 静置计时是否已经开着（避免每毫米鼠标移动都 SetTimer/KillTimer）
+static mut IDLE_ARMED: bool = false;
+/// 上一次「有人在用」的时刻
+static mut IDLE_LAST: Option<std::time::Instant> = None;
+
+/// 收纳态里发生了「人在用」的动作（鼠标经过 / 点击 / 拖图标）：计时拨回零点。
+/// 展开态和亮相态不需要隐藏，顺手把定时器撤掉。
+pub(crate) unsafe fn idle_touch(hwnd: HWND) {
+    if EXPANDED || PEEK || HIDDEN_BY_IDLE {
+        idle_stop(hwnd);
+        return;
+    }
+    IDLE_LAST = Some(std::time::Instant::now());
+    if IDLE_ARMED {
+        return;
+    }
+    SetTimer(hwnd, IDLE_TIMER_ID, IDLE_CHECK_MS, None);
+    IDLE_ARMED = true;
+}
+
+pub(crate) unsafe fn idle_stop(hwnd: HWND) {
+    if IDLE_ARMED {
+        let _ = KillTimer(hwnd, IDLE_TIMER_ID);
+        IDLE_ARMED = false;
+    }
+}
+
+/// 定时器到点：静置够久就把工具条淡出并藏起来
+pub(crate) unsafe fn idle_tick(hwnd: HWND) {
+    // 展开 / 亮相 / 正在拖 / 已经藏起来了 —— 都不该在这个纹理上隐藏
+    if EXPANDED || PEEK || HIDDEN_BY_IDLE || ICON_DOWN || SLIDING {
+        idle_stop(hwnd);
+        return;
+    }
+    let idle_ms = match IDLE_LAST {
+        Some(t) => t.elapsed().as_millis() as u64,
+        // 没记过起点（理论上不会）就当刚开始计时，别立刻消失
+        None => {
+            IDLE_LAST = Some(std::time::Instant::now());
+            return;
+        }
+    };
+    if idle_ms < IDLE_HIDE_MS {
+        return;
+    }
+    // 光标还压在图标上、只是没动（比如正盯着屏幕）—— 不算「没人用」
+    if cursor_over(hwnd) {
+        IDLE_LAST = Some(std::time::Instant::now());
+        return;
+    }
+    idle_stop(hwnd);
+    hide_tool_tip(hwnd);
+    crate::dbg::log("工具条静置自动隐藏");
+    FADE_HIDE_AFTER = true;
+    start_fade(hwnd, 0);
+}
+
+unsafe fn cursor_over(hwnd: HWND) -> bool {
+    let mut pt = POINT::default();
+    if GetCursorPos(&mut pt).is_err() {
+        return false;
+    }
+    let mut wr = RECT::default();
+    if GetWindowRect(hwnd, &mut wr).is_err() {
+        return false;
+    }
+    pt.x >= wr.left && pt.x < wr.right && pt.y >= wr.top && pt.y < wr.bottom
+}
+
+/// 从「静置隐藏」里亮回来（回到收纳态，透明度也复位）。
+/// 返回调用前是否真的处于隐藏状态 —— 调用方据此决定怎么继续。
+pub(crate) unsafe fn wake_from_idle(hwnd: HWND) -> bool {
+    if !HIDDEN_BY_IDLE {
+        return false;
+    }
+    HIDDEN_BY_IDLE = false;
+    FADE_HIDE_AFTER = false;
+    FADE_CUR = 180;
+    FADE_TARGET = 180;
+    let s = collapsed_size();
+    WIN_W = s;
+    WIN_H = s;
+    // 位置沿用隐藏前的（用户拖到哪儿就回哪儿），只要露出来
+    SetWindowPos(
+        hwnd,
+        HWND_TOPMOST,
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+    );
+    InvalidateRect(hwnd, None, true);
+    idle_touch(hwnd);
+    crate::dbg::log("工具条静置唤醒");
+    true
+}
+
+
+pub(crate) unsafe fn apply_action(hwnd: HWND, act: Action, state_ptr: *const RefCell<AppState>) {    let canvas_hwnd = HWND(TOOLBAR_CANVAS as *mut _);
     // 用户已经在点工具条了：还没到点的「右 Ctrl 延迟收起」作废，
     // 否则刚选好工具 360ms 后工具条会自己收起来
     canvas::cancel_collapse_timer();
@@ -173,6 +273,9 @@ pub(crate) unsafe fn toggle_expanded(hwnd: HWND) {
     if PEEK {
         peek_finish_now(hwnd);
     }
+    // 静置隐藏中按右 Ctrl（或再次双击 exe）：先把图标亮回来，
+    // 下面「取反」就是一次正常的收纳态→展开，和平时手感一致。
+    wake_from_idle(hwnd);
     // 切换状态后鼠标位置的含义全变了，旧的悬停索引和说明都不能带过去
     HOVER_IDX = -1;
     hide_tool_tip(hwnd);
@@ -225,6 +328,8 @@ pub(crate) unsafe fn toggle_expanded(hwnd: HWND) {
         FADE_CUR = 255;
         WIN_W = w;
         WIN_H = h;
+        // 展开着的时候不隐藏
+        idle_stop(hwnd);
 
         // 展开 = 用户要重新开始标注：关闭穿透态，画布重新接收鼠标。
         // 穿透态下空格已不再能展开工具条，唯一入口就是点主图标，
@@ -307,6 +412,8 @@ pub(crate) unsafe fn toggle_expanded(hwnd: HWND) {
 
         // 收进主图标 = 画布不再需要重绘，把大块内存还回去
         release_idle_memory();
+        // 收纳态从这一刻开始静置计时：一直没人碰就自动隐藏
+        idle_touch(hwnd);
     }
     InvalidateRect(hwnd, None, true);
 }

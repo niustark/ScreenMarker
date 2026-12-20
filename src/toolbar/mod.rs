@@ -60,6 +60,23 @@ static mut FADE_CUR: i32 = 180;
 static mut FADE_TARGET: i32 = 180;
 /// 淡出结束后要不要真的缩回收纳图标（亮相的退场靠这个衔接）
 static mut FADE_COLLAPSE_AFTER: bool = false;
+/// 淡出到全透明之后要不要真的把窗口藏起来（收纳态静置自动隐藏靠这个）
+static mut FADE_HIDE_AFTER: bool = false;
+
+// ---------- 收纳态静置自动隐藏 ----------
+//
+// 收纳成小图标后如果长时间没人碰，图标就一直占着屏幕一角；用户想要的是
+// 「不用的时候彻底让开，要用的时候一按右 Ctrl 就回来」。
+// 做法：收纳态起一个轻量定时器（2 秒一跳，只在收纳态存在），
+// 超过 IDLE_HIDE_MS 没有鼠标经过 / 点击就淡出到全透明再 SW_HIDE。
+// 隐藏后不响应任何鼠标（全透明的分层窗口仍会吃掉点击，必须真的藏起来），
+// 只有右 Ctrl / 再次双击 exe 才能唤醒。
+const IDLE_TIMER_ID: usize = 0x54;
+const IDLE_CHECK_MS: u32 = 2000;
+/// 收纳态静置多久后自动隐藏
+pub(crate) const IDLE_HIDE_MS: u64 = 30_000;
+/// 当前是不是「静置隐藏」状态（窗口 SW_HIDE）
+pub(crate) static mut HIDDEN_BY_IDLE: bool = false;
 
 // 渲染内容签名：尺寸或「状态」变化时才会重画 paint_content，否则直接复用
 // 已缓存的 4x 位图。悬停不进签名 —— 换格时只重画受影响的那两格。
@@ -161,6 +178,15 @@ unsafe fn step_fade(hwnd: HWND) {
 /// 一段淡入淡出结束：停表，并按需把亮相真正缩回收纳图标。
 unsafe fn finish_fade(hwnd: HWND) {
     let _ = KillTimer(hwnd, FADE_TIMER_ID);
+    if FADE_HIDE_AFTER {
+        // 淡到全透明了：真正藏起来，鼠标事件从此不再落到这块区域
+        FADE_HIDE_AFTER = false;
+        HIDDEN_BY_IDLE = true;
+        FADE_CUR = 0;
+        idle_stop(hwnd);
+        let _ = ShowWindow(hwnd, SW_HIDE);
+        return;
+    }
     if FADE_COLLAPSE_AFTER {
         FADE_COLLAPSE_AFTER = false;
         peek_finish_now(hwnd);
@@ -198,6 +224,11 @@ unsafe extern "system" fn toolbar_wndproc(
         }
         WM_TIMER if wparam.0 == FADE_TIMER_ID => {
             step_fade(hwnd);
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == IDLE_TIMER_ID => {
+            // 收纳态静置检查：到点了就淡出藏起来
+            idle_tick(hwnd);
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIP_TIMER_ID => {
@@ -330,6 +361,10 @@ unsafe extern "system" fn toolbar_wndproc(
         }
         WM_LBUTTONDOWN => {
             crate::hooks::note_our_window_clicked();
+            // 点图标也算「有人在用」，先把静置计时拨回来
+            if !HIDDEN_BY_IDLE {
+                idle_touch(hwnd);
+            }
             hide_tool_tip(hwnd);
             if PEEK {
                 // 亮相这两秒里被点到，说明用户就是要打开它：先缩回再走真展开，
@@ -382,6 +417,10 @@ unsafe extern "system" fn toolbar_wndproc(
                 dwHoverTime: 0,
             };
             let _ = TrackMouseEvent(&mut tme);
+            // 鼠标在图标上动 = 有人在用，静置计时从这一刻重新算
+            if !EXPANDED && !HIDDEN_BY_IDLE {
+                idle_touch(hwnd);
+            }
             if EXPANDED && !PEEK && !ICON_DOWN && !SLIDING {
                 // 和官网一致：鼠标压在哪个按钮上，哪个按钮就变红边 + 红图标。
                 // 只在「索引变化」时失效重绘，签名缓存会挡掉同一按钮内的重复刷新。
@@ -497,6 +536,9 @@ unsafe extern "system" fn toolbar_wndproc(
         }
         WM_RBUTTONUP => {
             crate::hooks::note_our_window_clicked();
+            if !HIDDEN_BY_IDLE {
+                idle_touch(hwnd);
+            }
             if PEEK {
                 // 亮相期间右键＝「我不想看」，收回去完事，不要顺手退出程序
                 end_first_run_peek(hwnd);
@@ -592,6 +634,9 @@ impl Toolbar {
 
             // 首次运行：展开亮相两秒再缩回去（之后永不再来）
             start_first_run_peek(hwnd);
+            // 直接把静置计时开起来：若上面走了亮相，idle_touch 会自己让路，
+            // 等缩回收纳态时再重新起表
+            idle_touch(hwnd);
 
             Ok(Toolbar { hwnd })
         }
