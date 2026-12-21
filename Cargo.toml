@@ -2,6 +2,7 @@
 name = "screenmarker"
 version = "0.2.7"
 edition = "2021"
+license-file = "LICENSE"
 
 # 构建脚本与图标资源统一放在 res/（路径均相对包根）
 build = "res/build.rs"
