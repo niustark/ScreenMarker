@@ -292,6 +292,11 @@ unsafe fn keyboard_owned_by_edit() -> bool {
 }
 
 unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // 托盘菜单打开时，键盘完全交给菜单自己（Esc 关闭菜单），
+    // 免得按右 Ctrl / Esc 顺手把标注层也切换了。
+    if crate::traymenu::is_open() {
+        return CallNextHookEx(KEYBOARD_HOOK, code, wparam, lparam);
+    }
     if code >= 0 {
         let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
         let state_ptr = G_STATE_PTR as *const RefCell<AppState>;

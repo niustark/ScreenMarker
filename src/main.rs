@@ -26,6 +26,8 @@ mod cursor;
 mod about;
 mod pencil;
 mod update;
+mod autostart;
+mod traymenu;
 
 use shape::*;
 use toolbar::Toolbar;
@@ -50,6 +52,8 @@ const WM_TRAYICON: u32 = WM_APP + 1;
 const ID_TRAY: u32 = 1;
 const ID_EXIT: usize = 1;
 const ID_ABOUT: usize = 2;
+const ID_AUTOSTART: usize = 3;
+const ID_SEP: usize = 0;
 
 // 第二个实例用这个广播消息把「已经跑着的那一个」唤出来。
 // RegisterWindowMessage 在同一会话里对同一字符串返回同一个号码，
@@ -214,29 +218,8 @@ unsafe extern "system" fn tray_wndproc(
                 let mut pt = POINT::default();
                 GetCursorPos(&mut pt);
                 SetForegroundWindow(hwnd);
-                let menu = CreatePopupMenu().expect("create menu");
-                AppendMenuW(menu, MF_STRING, ID_ABOUT, w!("关于"));
-                AppendMenuW(menu, MF_SEPARATOR, 0, None);
-                AppendMenuW(menu, MF_STRING, ID_EXIT, w!("退出"));
-                let cmd = TrackPopupMenu(
-                    menu,
-                    TPM_RETURNCMD | TPM_RIGHTBUTTON,
-                    pt.x,
-                    pt.y,
-                    0,
-                    hwnd,
-                    None,
-                );
-                DestroyMenu(menu);
-                match cmd.0 as usize {
-                    ID_EXIT => PostQuitMessage(0),
-                    ID_ABOUT => {
-                        if let Ok(m) = GetModuleHandleW(None) {
-                            about::show(m.into());
-                        }
-                    }
-                    _ => {}
-                }
+                // 菜单是自绘的圆角浮层（见 traymenu.rs），点外面 / 失焦 / Esc 自己会收。
+                traymenu::open(pt);
             }
             LRESULT(0)
         }
